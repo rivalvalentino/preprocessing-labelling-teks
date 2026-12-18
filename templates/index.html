@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="id"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Preprocessing &amp; Labelling Teks</title>
+<style>
+:root{--teal:#0f766e;--bg:#f4f7f7;--card:#fff;--ink:#123;--mut:#678;--line:#dde7e5}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+.layout{display:flex;min-height:100vh}
+aside{width:230px;background:linear-gradient(180deg,#0b3b37,var(--teal));color:#fff;padding:22px 16px;position:sticky;top:0;height:100vh}
+aside h1{font-size:19px;margin:0 0 4px}aside p{font-size:12px;opacity:.85}
+aside button{display:block;width:100%;text-align:left;background:transparent;color:#fff;border:0;
+ padding:11px 12px;border-radius:9px;cursor:pointer;font-size:14px;margin:3px 0}
+aside button.on{background:rgba(255,255,255,.18);font-weight:700}
+main{flex:1;padding:22px;max-width:1080px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:16px}
+button.btn{background:var(--teal);color:#fff;border:0;border-radius:9px;padding:9px 16px;cursor:pointer}
+button.sec{background:#e6f2f0;color:var(--teal);border:0;border-radius:9px;padding:9px 14px;cursor:pointer}
+button.danger{background:#fee;color:#b91c1c;border:0;border-radius:9px;padding:7px 12px;cursor:pointer}
+input,select,textarea{padding:8px;border:1px solid var(--line);border-radius:8px;font:inherit}
+textarea{width:100%}table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+th{background:var(--teal);color:#fff}.scroll{overflow:auto;max-height:460px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.kpi{background:#f0fdf9;border:1px solid var(--line);border-radius:12px;padding:14px}
+.kpi small{color:var(--mut);text-transform:uppercase}.kpi div{font-size:22px;font-weight:700;color:var(--teal)}
+.mut{color:var(--mut);font-size:13px}.tag{background:#e6f2f0;border-radius:99px;padding:2px 9px;font-size:12px}
+progress{width:100%;height:16px}label.chk{display:flex;gap:8px;align-items:center;padding:5px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:8px 22px}
+section{display:none}section.on{display:block}
+@media(max-width:760px){.layout{flex-direction:column}aside{width:auto;height:auto;position:static}
+aside nav{display:flex;flex-wrap:wrap}aside button{width:auto}}
+</style></head><body>
+<div class="layout">
+<aside><h1>Preprocessing &amp; Labelling Teks</h1>
+<p>Data mentah masuk, dataset bersih berlabel keluar.</p>
+<nav id="nav"></nav>
+<p>Dataset tersimpan permanen di SQLite server ini. Labelling otomatis memakai leksikon;
+labelling AI yang membaca sarkasme hanya ada di versi Muse.</p></aside>
+<main>
+<section id="s-data" class="on"><div class="card"><h2>1. Data Mentah</h2>
+<div class="row"><input type="file" id="file" accept=".csv,.tsv,.txt,.json,.xlsx,.xls">
+<button class="btn" onclick="upload()">Unggah</button>
+<button class="sec" onclick="contoh()">Coba data contoh</button></div>
+<p class="mut">CSV/TSV/TXT/JSON/XLSX, kolom teks/label/tanggal terdeteksi otomatis, maks 10.000 baris.</p>
+<textarea id="paste" rows="6" placeholder="Atau tempel teks di sini, satu baris satu data. Format opsional: teks | label | tanggal"></textarea>
+<div class="row"><input id="pasteName" placeholder="Nama dataset"><button class="btn" onclick="pasteData()">Simpan tempelan</button></div>
+</div><div class="card"><h2>Dataset Tersimpan</h2><div id="datasets"></div></div>
+<div class="card" id="activeCard" hidden><h2>Dataset Aktif</h2><div class="kpis" id="kpis"></div></div></section>
+
+<section id="s-pre"><div class="card"><h2>2. Preprocessing</h2><div class="grid" id="toggles"></div>
+<div class="row" style="margin-top:10px"><button class="btn" onclick="saveSettings()">Terapkan ke Dataset</button>
+<span class="mut" id="preStatus"></span></div></div>
+<div class="card"><h2>Kamus Tambahan Sendiri</h2>
+<p class="mut">Slang: satu baris <code>kata=pengganti</code>. Stopword: satu kata per baris.</p>
+<div class="row"><textarea id="slangExtra" rows="4" style="flex:1" placeholder="lemot=lambat"></textarea>
+<textarea id="stopExtra" rows="4" style="flex:1" placeholder="kata"></textarea></div></div>
+<div class="card"><h2>Pratinjau Tahap demi Tahap</h2>
+<textarea id="previewText" rows="3">RT @toko: Mantap bangettt!!! Admin gercep, nggak nyesel beli 😍 https://toko.id/x #recommended</textarea>
+<button class="sec" onclick="preview()">Lihat tahapnya</button><div class="scroll" id="previewOut"></div></div></section>
+
+<section id="s-label"><div class="card"><h2>3. Labelling</h2>
+<div class="row"><input id="labelsInput" style="flex:1" placeholder="positif, netral, negatif">
+<button class="sec" onclick="saveLabels()">Simpan daftar label</button>
+<button class="btn" onclick="labelOtomatis()">Label Otomatis (Leksikon)</button></div>
+<p class="mut">Label leksikon adalah draf usulan. Koreksi manual di tabel; pintasan: fokus baris lalu tekan 1/2/3 untuk label urutan daftar.</p>
+<progress id="prog" max="100" value="0"></progress><p class="mut" id="progText"></p>
+<div class="row"><select id="filterLabel"><option value="">Semua</option><option value="__kosong">Belum berlabel</option>
+<option value="__ragu">Ragu (skor leksikon kecil)</option></select>
+<input id="search" placeholder="Cari teks..." style="flex:1"></div>
+<div class="scroll" id="labelTable"></div></div></section>
+
+<section id="s-check"><div class="card"><h2>4. Pemeriksaan</h2>
+<button class="btn" onclick="check()">Periksa Dataset</button><div id="checkOut"></div></div></section>
+
+<section id="s-export"><div class="card"><h2>5. Ekspor &amp; Laporan</h2>
+<div class="row">
+<button class="btn" onclick="dl('bersih')">CSV Bersih Berlabel</button>
+<button class="sec" onclick="dl('asli')">CSV Teks Asli</button>
+<button class="sec" onclick="dl('audit')">CSV Audit</button>
+<button class="sec" onclick="dl('json')">JSON</button>
+<button class="sec" onclick="laporan()">Laporan A4 Siap Cetak</button></div>
+<p class="mut">CSV bersih berlabel siap diunggah ke aplikasi Analisis Sentimen.</p></div></section>
+</main></div>
+<script>
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let active=null, rows=[];
+const stages=[["data","1. Data Mentah"],["pre","2. Preprocessing"],["label","3. Labelling"],
+ ["check","4. Pemeriksaan"],["export","5. Ekspor & Laporan"]];
+$("nav").innerHTML=stages.map((s,i)=>`<button data-s="${s[0]}" class="${i?"":"on"}">${s[1]}</button>`).join("");
+document.querySelectorAll("#nav button").forEach(b=>b.onclick=()=>{
+ document.querySelectorAll("#nav button").forEach(x=>x.classList.toggle("on",x===b));
+ stages.forEach(s=>$("s-"+s[0]).classList.toggle("on",s[0]===b.dataset.s));});
+async function api(url,opt){const r=await fetch(url,opt);const d=await r.json().catch(()=>({}));
+ if(!r.ok)throw new Error(d.error||r.statusText);return d}
+const TOGGLES=[["case_folding","Case folding"],["hapus_url","Hapus URL"],["hapus_mention","Hapus mention"],
+ ["hapus_rt","Hapus RT"],["hapus_emoji","Hapus emoji"],["hapus_angka","Hapus angka"],
+ ["hapus_tanda_baca","Hapus tanda baca"],["hashtag_jadi_kata","Hashtag jadi kata"],
+ ["huruf_berulang","Huruf berulang"],["normalisasi_slang","Normalisasi slang"],
+ ["tokenizing","Tokenizing"],["stopword","Stopword removal"],["stemming","Stemming"],
+ ["sisihkan_duplikat","Sisihkan duplikat"],["sisihkan_kosong","Sisihkan kosong"]];
+function renderToggles(s){$("toggles").innerHTML=TOGGLES.map(t=>
+ `<label class="chk"><input type="checkbox" id="tg-${t[0]}" ${s[t[0]]?"checked":""}> ${t[1]}</label>`).join("")}
+function settings(){const o={};TOGGLES.forEach(t=>o[t[0]]=$("tg-"+t[0]).checked);return o}
+function slangExtra(){const o={};$("slangExtra").value.split("\n").forEach(l=>{
+ const[a,b]=l.split("=");if(a&&b)o[a.trim().toLowerCase()]=b.trim().toLowerCase()});return o}
+function stopExtra(){return $("stopExtra").value.split("\n").map(s=>s.trim().toLowerCase()).filter(Boolean)}
+async function loadDatasets(){const ds=await api("/api/datasets");
+ $("datasets").innerHTML=ds.length?`<table><tr><th>Nama</th><th>Aktif</th><th>Berlabel</th><th></th></tr>`+
+ ds.map(d=>`<tr><td>${esc(d.name)}</td><td>${d.aktif}</td><td>${d.berlabel}</td>
+ <td><button class="sec" onclick="openDs(${d.id})">Buka</button>
+ <button class="danger" onclick="delDs(${d.id})">Hapus</button></td></tr>`).join("")+"</table>"
+ :'<p class="mut">Belum ada dataset.</p>'}
+async function openDs(id){const d=await api("/api/dataset/"+id);active=d;rows=d.rows;
+ $("activeCard").hidden=false;
+ $("kpis").innerHTML=[["Total",d.total],["Aktif",d.aktif],["Duplikat",d.duplikat],
+  ["Kosong",d.kosong],["Berlabel",d.berlabel+" / "+d.aktif]]
+  .map(k=>`<div class="kpi"><small>${k[0]}</small><div>${k[1]}</div></div>`).join("");
+ renderToggles(d.settings);$("labelsInput").value=d.labels.join(", ");
+ $("slangExtra").value=Object.entries(d.slang_extra).map(([a,b])=>a+"="+b).join("\n");
+ $("stopExtra").value=d.stopword_extra.join("\n");renderLabels()}
+async function delDs(id){if(confirm("Hapus dataset ini?")){await api("/api/dataset/"+id,{method:"DELETE"});
+ if(active&&active.id===id){active=null;$("activeCard").hidden=true}loadDatasets()}}
+async function upload(){const f=$("file").files[0];if(!f)return alert("Pilih file dulu");
+ const fd=new FormData();fd.append("file",f);
+ const d=await api("/api/upload",{method:"POST",body:fd});
+ alert(`Terunggah: ${d.aktif} baris aktif. Pemetaan kolom: ${JSON.stringify(d.pemetaan)}`);
+ await loadDatasets();openDs(d.id)}
+async function contoh(){const d=await api("/api/contoh",{method:"POST"});
+ await loadDatasets();openDs(d.id)}
+async function pasteData(){const d=await api("/api/paste",{method:"POST",
+ headers:{"Content-Type":"application/json"},
+ body:JSON.stringify({text:$("paste").value,name:$("pasteName").value})});
+ await loadDatasets();openDs(d.id)}
+function need(){if(!active){alert("Buka dataset dulu di tahap Data Mentah");return false}return true}
+async function saveSettings(){if(!need())return;
+ const d=await api(`/api/dataset/${active.id}/settings`,{method:"POST",
+  headers:{"Content-Type":"application/json"},body:JSON.stringify({settings:settings(),
+  labels:$("labelsInput").value.split(",").map(s=>s.trim()).filter(Boolean),
+  slang_extra:slangExtra(),stopword_extra:stopExtra()})});
+ $("preStatus").textContent=`Diterapkan: ${d.aktif} aktif, ${d.duplikat} duplikat, ${d.kosong} kosong.`;
+ await loadDatasets();openDs(d.id)}
+async function saveLabels(){await saveSettings()}
+async function preview(){const d=await api("/api/preview",{method:"POST",
+ headers:{"Content-Type":"application/json"},body:JSON.stringify({text:$("previewText").value,
+ settings:settings(),slang_extra:slangExtra(),stopword_extra:stopExtra()})});
+ $("previewOut").innerHTML="<table><tr><th>Tahap</th><th>Hasil</th></tr>"+
+ d.steps.map(s=>`<tr><td>${esc(s.tahap)}</td><td>${esc(s.hasil)}</td></tr>`).join("")+"</table>"}
+async function labelOtomatis(){if(!need())return;
+ const d=await api(`/api/dataset/${active.id}/label-otomatis`,{method:"POST",
+  headers:{"Content-Type":"application/json"},body:"{}"});
+ alert(d.dilabeli+" baris dilabeli leksikon. Koreksi yang ragu secara manual.");
+ await loadDatasets();openDs(d.id)}
+function renderLabels(){if(!active)return;
+ const aktif=rows.filter(r=>r.status==="aktif");
+ const ber=aktif.filter(r=>r.label).length;
+ $("prog").value=aktif.length?ber/aktif.length*100:0;
+ $("progText").textContent=`Progres labelling: ${ber} dari ${aktif.length} baris aktif.`;
+ const f=$("filterLabel").value,q=$("search").value.toLowerCase();
+ let list=aktif.filter(r=>(!q||r.teks_asli.toLowerCase().includes(q))&&
+   (!f||(f==="__kosong"?!r.label:f==="__ragu"?(r.label_sumber==="leksikon"&&Math.abs(r.skor||0)<=0.5):r.label===f)));
+ $("labelTable").innerHTML="<table><tr><th>Teks Asli</th><th>Teks Bersih</th><th>Label</th><th>Sumber</th></tr>"+
+ list.slice(0,300).map(r=>`<tr tabindex="0" data-id="${r.id}">
+  <td contenteditable="true" onblur="editRow(${r.id},this.innerText)">${esc(r.teks_asli)}</td>
+  <td>${esc(r.teks_bersih)}</td>
+  <td><select onchange="setLabel(${r.id},this.value)"><option value="">—</option>
+  ${active.labels.map(l=>`<option ${l===r.label?"selected":""}>${esc(l)}</option>`).join("")}</select></td>
+  <td><span class="tag">${esc(r.label_sumber||"-")}${r.skor!=null?" ("+r.skor+")":""}</span></td></tr>`).join("")
+ +"</table>"+(list.length>300?`<p class="mut">Menampilkan 300 dari ${list.length}.</p>`:"");
+ document.querySelectorAll("#labelTable tr[data-id]").forEach(tr=>tr.onkeydown=e=>{
+  const i=parseInt(e.key)-1;if(active.labels[i])setLabel(+tr.dataset.id,active.labels[i])})}
+async function setLabel(id,label){await api("/api/row/"+id,{method:"POST",
+ headers:{"Content-Type":"application/json"},body:JSON.stringify({label})});
+ const r=rows.find(x=>x.id===id);r.label=label||null;r.label_sumber=label?"manual":null;renderLabels()}
+async function editRow(id,teks){await api("/api/row/"+id,{method:"POST",
+ headers:{"Content-Type":"application/json"},body:JSON.stringify({teks_asli:teks.trim()})});
+ openDs(active.id)}
+$("filterLabel").onchange=renderLabels;$("search").oninput=renderLabels;
+async function check(){if(!need())return;const p=await api(`/api/dataset/${active.id}/pemeriksaan`);
+ const dist=Object.entries(p.distribusi).map(([k,v])=>`<tr><td>${esc(k)}</td><td>${v}</td>
+  <td>${(v/Math.max(p.berlabel,1)*100).toFixed(1)}%</td></tr>`).join("");
+ $("checkOut").innerHTML=`<div class="kpis" style="margin:12px 0">
+ ${[["Siap analisis",p.siap?"Ya":"Belum"],["Aktif",p.aktif],["Berlabel",p.berlabel],
+    ["Belum berlabel",p.belum],["Ketimpangan",p.ketimpangan||"-"],["Label ragu",p.ragu],
+    ["Bertentangan",p.bertentangan]]
+   .map(k=>`<div class="kpi"><small>${k[0]}</small><div>${k[1]}</div></div>`).join("")}</div>
+ <h3>Distribusi Label</h3><table><tr><th>Label</th><th>Jumlah</th><th>Porsi</th></tr>${dist}</table>
+ <h3>Kata Terbanyak</h3><p>${p.kata_terbanyak.map(([w,c])=>esc(w)+" ("+c+")").join(", ")}</p>
+ <h3>Kata Khas per Label</h3><table><tr><th>Label</th><th>Kata khas</th></tr>
+ ${Object.entries(p.kata_khas).map(([l,ws])=>`<tr><td>${esc(l)}</td><td>${esc(ws.map(w=>w[0]).join(", "))}</td></tr>`).join("")}</table>`}
+function dl(jenis){if(need())location.href=`/api/dataset/${active.id}/export/${jenis}`}
+function laporan(){if(need())window.open(`/api/dataset/${active.id}/laporan`,"_blank")}
+renderToggles({case_folding:1,hapus_url:1,hapus_mention:1,hapus_rt:1,hapus_emoji:1,hapus_angka:1,
+ hapus_tanda_baca:1,hashtag_jadi_kata:1,huruf_berulang:1,normalisasi_slang:1,tokenizing:1,
+ stopword:1,stemming:1,sisihkan_duplikat:1,sisihkan_kosong:1});
+loadDatasets();
+</script></body></html>
