@@ -1,8 +1,10 @@
 """Preprocessing & Labelling Teks — Flask + SQLite.
 
 Alur 5 tahap: data mentah -> preprocessing Indonesia -> labelling
-(leksikon + manual) -> pemeriksaan -> ekspor & laporan A4.
-Dataset tersimpan permanen di SQLite.
+(leksikon + AI/LLM via API kompatibel OpenAI + manual) -> pemeriksaan
+-> ekspor & laporan A4. Dataset tersimpan permanen di SQLite.
+API key LLM tersimpan lokal (SQLite/.env, keduanya di .gitignore)
+atau lewat variabel lingkungan LLM_API_KEY/LLM_BASE_URL/LLM_MODEL.
 """
 import csv
 import io
@@ -11,11 +13,32 @@ import os
 import re
 import sqlite3
 import collections
+import time
+import urllib.error
+import urllib.request
 from datetime import datetime
 
 from flask import Flask, jsonify, render_template, request, Response, abort
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+
+def _load_dotenv():
+    """Baca .env lokal sederhana (tanpa menimpa variabel lingkungan asli)."""
+    path = os.path.join(BASE, ".env")
+    if not os.path.exists(path):
+        return
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    except OSError:
+        pass
+
+_load_dotenv()
 DB_PATH = os.environ.get("PREPROCESSING_DB", os.path.join(BASE, "data", "preprocessing.db"))
 MAX_ROWS = 10000
 app = Flask(__name__)
@@ -87,6 +110,14 @@ def db():
         id INTEGER PRIMARY KEY AUTOINCREMENT, dataset_id INTEGER,
         teks_asli TEXT, teks_bersih TEXT, label TEXT, label_sumber TEXT,
         skor REAL, tanggal TEXT, status TEXT)""")
+    cols = {r[1] for r in con.execute("PRAGMA table_info(rows)")}
+    if "keyakinan" not in cols:
+        con.execute("ALTER TABLE rows ADD COLUMN keyakinan REAL")
+    if "alasan" not in cols:
+        con.execute("ALTER TABLE rows ADD COLUMN alasan TEXT")
+    con.execute("""CREATE TABLE IF NOT EXISTS llm_settings(
+        id INTEGER PRIMARY KEY CHECK(id=1), provider TEXT, base_url TEXT,
+        model TEXT, api_key TEXT, temperature REAL, batch_size INTEGER)""")
     return con
 
 def get_dataset(con, did):
@@ -299,6 +330,139 @@ def summary(did):
         "distribusi": dict(dist),
     }
 
+# ---------------------------------------------------------------- AI / LLM
+LLM_PRESETS = {
+    "openai": {"nama": "OpenAI", "base_url": "https://api.openai.com/v1",
+               "model": "gpt-4o-mini"},
+    "openrouter": {"nama": "OpenRouter", "base_url": "https://openrouter.ai/api/v1",
+                   "model": "openai/gpt-4o-mini"},
+    "groq": {"nama": "Groq", "base_url": "https://api.groq.com/openai/v1",
+             "model": "llama-3.3-70b-versatile"},
+    "gemini": {"nama": "Gemini (endpoint kompatibel OpenAI)",
+               "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+               "model": "gemini-2.0-flash"},
+    "ollama": {"nama": "Ollama (lokal)", "base_url": "http://localhost:11434/v1",
+               "model": "llama3.1"},
+    "kustom": {"nama": "Kustom", "base_url": "", "model": ""},
+}
+LLM_DEFAULTS = {"provider": "openai", "base_url": LLM_PRESETS["openai"]["base_url"],
+                "model": LLM_PRESETS["openai"]["model"], "api_key": "",
+                "temperature": 0.0, "batch_size": 20}
+
+class LLMError(Exception):
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
+def llm_settings():
+    """Pengaturan efektif: tersimpan di SQLite, ditimpa variabel lingkungan."""
+    con = db()
+    row = con.execute("SELECT * FROM llm_settings WHERE id=1").fetchone()
+    con.close()
+    s = dict(LLM_DEFAULTS)
+    if row:
+        s.update({k: row[k] for k in s if row[k] is not None})
+    env = {}
+    for field, var in (("api_key", "LLM_API_KEY"), ("base_url", "LLM_BASE_URL"),
+                       ("model", "LLM_MODEL")):
+        if os.environ.get(var):
+            s[field] = os.environ[var]
+            env[field] = var
+    s["env_override"] = env
+    s["base_url"] = (s["base_url"] or "").rstrip("/")
+    return s
+
+def mask_key(key):
+    if not key:
+        return ""
+    return "••••••••" + key[-4:] if len(key) > 4 else "••••"
+
+def llm_public_settings():
+    s = llm_settings()
+    return {"provider": s["provider"], "base_url": s["base_url"], "model": s["model"],
+            "temperature": s["temperature"], "batch_size": s["batch_size"],
+            "api_key_set": bool(s["api_key"]), "api_key_masked": mask_key(s["api_key"]),
+            "env_override": s["env_override"], "presets": LLM_PRESETS}
+
+def _provider_error(status, raw):
+    msg = ""
+    try:
+        data = json.loads(raw)
+        err = data.get("error") or {}
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        msg = msg or data.get("message") or ""
+    except (ValueError, AttributeError):
+        msg = (raw or "").strip()[:300]
+    if status == 401:
+        return f"API key ditolak penyedia (401). Periksa key dan hak akses model. Pesan penyedia: {msg}"
+    if status == 403:
+        return f"Akses ditolak penyedia (403). Periksa key/model. Pesan penyedia: {msg}"
+    if status == 404:
+        return f"Endpoint atau model tidak ditemukan (404). Periksa base URL dan nama model. Pesan penyedia: {msg}"
+    if status == 429:
+        return f"Batas laju/kuota penyedia tercapai (429). Tunggu sebentar atau periksa kuota. Pesan penyedia: {msg}"
+    if status and status >= 500:
+        return f"Server penyedia bermasalah ({status}). Coba lagi nanti. Pesan penyedia: {msg}"
+    return f"Penyedia mengembalikan error {status}: {msg}"
+
+def call_llm(messages, settings=None, max_tokens=None, timeout=60):
+    """POST {base_url}/chat/completions (kompatibel OpenAI) via urllib."""
+    s = settings or llm_settings()
+    if not s["base_url"]:
+        raise LLMError("Base URL AI belum diisi. Buka panel Pengaturan AI.")
+    if not s["model"]:
+        raise LLMError("Nama model AI belum diisi. Buka panel Pengaturan AI.")
+    payload = {"model": s["model"], "messages": messages,
+               "temperature": float(s["temperature"] or 0)}
+    if max_tokens:
+        payload["max_tokens"] = max_tokens
+    body = json.dumps(payload).encode("utf-8")
+    last = None
+    for attempt in range(3):
+        req = urllib.request.Request(
+            s["base_url"] + "/chat/completions", data=body, method="POST",
+            headers={"Content-Type": "application/json",
+                     **({"Authorization": "Bearer " + s["api_key"]} if s["api_key"] else {})})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            content = data["choices"][0]["message"]["content"]
+            if isinstance(content, list):
+                content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+            return content or ""
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace")
+            last = LLMError(_provider_error(e.code, raw), e.code)
+            if e.code != 429 and e.code < 500:
+                raise last
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            last = LLMError(f"Tidak bisa menghubungi penyedia AI di {s['base_url']}: {e}. "
+                            "Periksa base URL dan koneksi internet (untuk Ollama, pastikan server lokal berjalan).")
+        except (ValueError, KeyError, IndexError, TypeError) as e:
+            raise LLMError(f"Respons penyedia AI tidak dikenali: {e}")
+        if attempt < 2:
+            time.sleep(1.5 * (attempt + 1))
+    raise last
+
+def parse_llm_items(content):
+    """Parse JSON array dari balasan LLM secara toleran."""
+    text = (content or "").strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I | re.M).strip()
+    data = None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        start, end = text.find("["), text.rfind("]")
+        if start >= 0 and end > start:
+            data = json.loads(text[start:end + 1])
+    if isinstance(data, dict):
+        for key in ("hasil", "data", "items", "labels", "results"):
+            if isinstance(data.get(key), list):
+                data = data[key]; break
+    if not isinstance(data, list):
+        raise ValueError("balasan AI bukan JSON array")
+    return data
+
 # ---------------------------------------------------------------- routes
 @app.route("/")
 def index():
@@ -419,6 +583,139 @@ def label_otomatis(did):
     out = summary(did); out["dilabeli"] = n
     return jsonify(out)
 
+@app.route("/api/llm/settings", methods=["GET", "POST"])
+def llm_settings_route():
+    if request.method == "GET":
+        return jsonify(llm_public_settings())
+    body = request.get_json(force=True)
+    provider = body.get("provider") or "kustom"
+    if provider not in LLM_PRESETS:
+        abort(400, "Penyedia tidak dikenal")
+    base_url = (body.get("base_url") or "").strip().rstrip("/")
+    if base_url and not re.match(r"^https?://", base_url):
+        abort(400, "Base URL harus diawali http:// atau https://")
+    try:
+        temperature = float(body.get("temperature", 0))
+        batch_size = int(body.get("batch_size", 20))
+    except (TypeError, ValueError):
+        abort(400, "Suhu dan ukuran batch harus berupa angka")
+    if not 0 <= temperature <= 2:
+        abort(400, "Suhu harus antara 0 dan 2")
+    if not 1 <= batch_size <= 100:
+        abort(400, "Ukuran batch harus antara 1 dan 100")
+    con = db()
+    row = con.execute("SELECT api_key FROM llm_settings WHERE id=1").fetchone()
+    api_key = (row["api_key"] if row else "") or ""
+    if body.get("hapus_api_key"):
+        api_key = ""
+    elif (body.get("api_key") or "").strip():
+        api_key = body["api_key"].strip()
+    con.execute("INSERT INTO llm_settings(id,provider,base_url,model,api_key,temperature,batch_size)"
+                " VALUES(1,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET provider=excluded.provider,"
+                " base_url=excluded.base_url, model=excluded.model, api_key=excluded.api_key,"
+                " temperature=excluded.temperature, batch_size=excluded.batch_size",
+                (provider, base_url, (body.get("model") or "").strip(),
+                 api_key, temperature, batch_size))
+    con.commit(); con.close()
+    return jsonify(llm_public_settings())
+
+@app.route("/api/llm/test", methods=["POST"])
+def llm_test():
+    s = llm_settings()
+    started = time.time()
+    try:
+        reply = call_llm([{"role": "user", "content": "Balas hanya dengan kata: OK"}],
+                         settings={**s, "temperature": 0}, max_tokens=16, timeout=30)
+    except LLMError as e:
+        return jsonify(ok=False, error=str(e), status=e.status, model=s["model"])
+    return jsonify(ok=True, model=s["model"], base_url=s["base_url"],
+                   balasan=reply.strip()[:100],
+                   durasi_ms=int((time.time() - started) * 1000))
+
+@app.route("/api/dataset/<int:did>/label-ai", methods=["POST"])
+def label_ai(did):
+    """Labeli satu batch; UI memanggil berulang sampai selesai (progres per batch)."""
+    body = request.get_json(silent=True) or {}
+    mode = body.get("mode") if body.get("mode") in ("belum", "semua") else "belum"
+    exclude = {int(x) for x in (body.get("exclude_ids") or []) if str(x).isdigit()}
+    after_id = int(body.get("after_id") or 0)
+    s = llm_settings()
+    batch_size = max(1, min(100, int(s["batch_size"] or 20)))
+    con = db(); d = get_dataset(con, did)
+    labels = json.loads(d["labels"])
+    aktif = [r for r in dataset_rows(con, did) if r["status"] == "aktif"]
+    if mode == "semua":
+        target = aktif
+        batch = [r for r in aktif if r["id"] > after_id][:batch_size]
+    else:
+        target = [r for r in aktif if not r["label"]]
+        batch = [r for r in target if r["id"] not in exclude][:batch_size]
+    if not batch:
+        con.close()
+        return jsonify(ok=True, selesai=True, dilabeli=0, gagal=[],
+                       total_target=len(target), sisa=0, next_after_id=after_id)
+    items = [{"id": r["id"], "teks": r["teks_asli"]} for r in batch]
+    prompt = (
+        "Kamu adalah anotator label teks bahasa Indonesia. Beri label untuk setiap teks "
+        f"berikut. Label yang boleh dipakai hanya: {', '.join(labels)}. "
+        "Perhatikan slang, negasi, dan sarkasme. Balas HANYA JSON array tanpa teks lain, "
+        'dengan format [{"id": <id>, "label": "<label>", "keyakinan": <0 sampai 1>, '
+        '"alasan_singkat": "<maks 12 kata>"}] untuk semua id yang diberikan.\n\n'
+        + json.dumps(items, ensure_ascii=False))
+    try:
+        content = call_llm(
+            [{"role": "system", "content": "Kamu anotator data yang teliti dan hanya membalas JSON valid."},
+             {"role": "user", "content": prompt}], settings=s)
+        parsed = parse_llm_items(content)
+    except LLMError as e:
+        con.close()
+        return jsonify(ok=False, selesai=True, error=str(e), status=e.status, dilabeli=0,
+                       gagal=[{"id": r["id"], "error": str(e)} for r in batch],
+                       total_target=len(target), sisa=len(target), next_after_id=after_id)
+    except ValueError as e:
+        gagal = [{"id": r["id"], "error": f"Format balasan AI tidak valid: {e}"} for r in batch]
+        con.close()
+        return jsonify(ok=True, selesai=False, dilabeli=0, gagal=gagal,
+                       total_target=len(target),
+                       sisa=max(0, len(target) - len(exclude) - len(batch)),
+                       next_after_id=max(r["id"] for r in batch))
+    by_id = {}
+    for item in parsed:
+        if isinstance(item, dict) and str(item.get("id", "")).isdigit():
+            by_id[int(item["id"])] = item
+    label_set = {l.lower(): l for l in labels}
+    dilabeli, gagal = 0, []
+    for r in batch:
+        item = by_id.get(r["id"])
+        if not item:
+            gagal.append({"id": r["id"], "error": "AI tidak mengembalikan label untuk baris ini"})
+            continue
+        label = label_set.get(str(item.get("label") or "").strip().lower())
+        if not label:
+            gagal.append({"id": r["id"],
+                          "error": f"Label AI '{item.get('label')}' tidak ada di daftar label"})
+            continue
+        try:
+            conf = float(item.get("keyakinan"))
+            if 1 < conf <= 100:
+                conf /= 100
+            conf = max(0.0, min(1.0, conf))
+        except (TypeError, ValueError):
+            conf = None
+        alasan = str(item.get("alasan_singkat") or item.get("alasan") or "")[:300] or None
+        con.execute("UPDATE rows SET label=?, label_sumber=?, skor=?, keyakinan=?, alasan=? WHERE id=?",
+                    (label, f"ai:{s['model']}"[:120], conf, conf, alasan, r["id"]))
+        dilabeli += 1
+    con.commit(); con.close()
+    next_after = max(r["id"] for r in batch)
+    if mode == "semua":
+        sisa = sum(1 for r in aktif if r["id"] > next_after)
+    else:
+        sisa = max(0, len(target) - len(exclude) - dilabeli - len(gagal))
+    return jsonify(ok=True, selesai=sisa == 0, dilabeli=dilabeli, gagal=gagal,
+                   total_target=len(target), sisa=sisa, next_after_id=next_after,
+                   model=s["model"])
+
 @app.route("/api/row/<int:rid>", methods=["POST"])
 def update_row(rid):
     body = request.get_json(force=True)
@@ -496,10 +793,12 @@ def export(did, jenis):
                             [[r["teks_asli"], r["label"] or "", r["tanggal"] or ""] for r in aktif])
     if jenis == "audit":
         return csv_response("dataset-audit.csv",
-                            ["teks_asli", "teks_bersih", "label", "sumber_label", "skor", "tanggal", "status"],
+                            ["teks_asli", "teks_bersih", "label", "sumber_label", "skor",
+                             "keyakinan", "alasan", "tanggal", "status"],
                             [[r["teks_asli"], r["teks_bersih"], r["label"] or "",
                               r["label_sumber"] or "", r["skor"] if r["skor"] is not None else "",
-                              r["tanggal"] or "", r["status"]] for r in rows])
+                              r["keyakinan"] if r["keyakinan"] is not None else "",
+                              r["alasan"] or "", r["tanggal"] or "", r["status"]] for r in rows])
     if jenis == "json":
         payload = [{"teks": r["teks_bersih"], "teks_asli": r["teks_asli"],
                     "label": r["label"], "tanggal": r["tanggal"]} for r in aktif]

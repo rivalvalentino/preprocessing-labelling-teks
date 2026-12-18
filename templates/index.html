@@ -35,8 +35,8 @@ aside nav{display:flex;flex-wrap:wrap}aside button{width:auto}}
 <aside><h1>Preprocessing &amp; Labelling Teks</h1>
 <p>Data mentah masuk, dataset bersih berlabel keluar.</p>
 <nav id="nav"></nav>
-<p>Dataset tersimpan permanen di SQLite server ini. Labelling otomatis memakai leksikon;
-labelling AI yang membaca sarkasme hanya ada di versi Muse.</p></aside>
+<p>Dataset tersimpan permanen di SQLite server ini. Labelling otomatis memakai leksikon,
+atau AI/LLM pilihanmu sendiri lewat panel Pengaturan AI.</p></aside>
 <main>
 <section id="s-data" class="on"><div class="card"><h2>1. Data Mentah</h2>
 <div class="row"><input type="file" id="file" accept=".csv,.tsv,.txt,.json,.xlsx,.xls">
@@ -63,7 +63,14 @@ labelling AI yang membaca sarkasme hanya ada di versi Muse.</p></aside>
 <div class="row"><input id="labelsInput" style="flex:1" placeholder="positif, netral, negatif">
 <button class="sec" onclick="saveLabels()">Simpan daftar label</button>
 <button class="btn" onclick="labelOtomatis()">Label Otomatis (Leksikon)</button></div>
-<p class="mut">Label leksikon adalah draf usulan. Koreksi manual di tabel; pintasan: fokus baris lalu tekan 1/2/3 untuk label urutan daftar.</p>
+<div class="row" style="margin-top:10px">
+<select id="aiMode"><option value="belum">AI: hanya baris belum berlabel</option>
+<option value="semua">AI: semua baris aktif (timpa label lama)</option></select>
+<button class="btn" id="aiBtn" onclick="labelAI()">Labeli dengan AI</button>
+<span class="mut" id="aiStatus">Atur penyedia/model/API key di panel Pengaturan AI. Teks dikirim ke penyedia pilihanmu; biaya API ditanggungmu.</span></div>
+<progress id="aiProg" max="100" value="0" hidden></progress>
+<div id="aiFail" class="mut"></div>
+<p class="mut">Label leksikon dan AI adalah draf usulan. Koreksi manual di tabel; pintasan: fokus baris lalu tekan 1/2/3 untuk label urutan daftar.</p>
 <progress id="prog" max="100" value="0"></progress><p class="mut" id="progText"></p>
 <div class="row"><select id="filterLabel"><option value="">Semua</option><option value="__kosong">Belum berlabel</option>
 <option value="__ragu">Ragu (skor leksikon kecil)</option></select>
@@ -81,13 +88,36 @@ labelling AI yang membaca sarkasme hanya ada di versi Muse.</p></aside>
 <button class="sec" onclick="dl('json')">JSON</button>
 <button class="sec" onclick="laporan()">Laporan A4 Siap Cetak</button></div>
 <p class="mut">CSV bersih berlabel siap diunggah ke aplikasi Analisis Sentimen.</p></div></section>
+
+<section id="s-ai"><div class="card"><h2>Pengaturan AI / LLM</h2>
+<p class="mut">Labelling AI memakai endpoint chat completions yang kompatibel OpenAI dari penyedia
+pilihanmu. API key tersimpan lokal di SQLite server ini (tidak ikut terpush ke GitHub) dan
+ditampilkan ter-mask. Variabel lingkungan <code>LLM_API_KEY</code>, <code>LLM_BASE_URL</code>,
+dan <code>LLM_MODEL</code> mengalahkan pengaturan tersimpan. Teks dataset dikirim ke penyedia
+yang kamu pilih dan biaya API ditanggungmu.</p>
+<div class="grid">
+<label>Penyedia<br><select id="aiProvider" style="width:100%"></select></label>
+<label>Base URL<br><input id="aiBaseUrl" style="width:100%" placeholder="https://api.openai.com/v1"></label>
+<label>Nama model<br><input id="aiModel" style="width:100%" placeholder="gpt-4o-mini"></label>
+<label>API key<br><input id="aiKey" type="password" style="width:100%" autocomplete="off"
+ placeholder="Kosongkan bila tidak ingin mengubah key tersimpan"></label>
+<label>Suhu (0–2)<br><input id="aiTemp" type="number" step="0.1" min="0" max="2" style="width:100%"></label>
+<label>Ukuran batch (1–100)<br><input id="aiBatch" type="number" min="1" max="100" style="width:100%"></label>
+</div>
+<p class="mut" id="aiKeyInfo"></p>
+<label class="chk"><input type="checkbox" id="aiHapusKey"> Hapus API key tersimpan</label>
+<div class="row" style="margin-top:10px">
+<button class="btn" onclick="saveAI()">Simpan Pengaturan AI</button>
+<button class="sec" onclick="testAI()">Tes Koneksi</button>
+<span class="mut" id="aiTestOut"></span></div>
+</div></section>
 </main></div>
 <script>
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let active=null, rows=[];
 const stages=[["data","1. Data Mentah"],["pre","2. Preprocessing"],["label","3. Labelling"],
- ["check","4. Pemeriksaan"],["export","5. Ekspor & Laporan"]];
+ ["check","4. Pemeriksaan"],["export","5. Ekspor & Laporan"],["ai","Pengaturan AI"]];
 $("nav").innerHTML=stages.map((s,i)=>`<button data-s="${s[0]}" class="${i?"":"on"}">${s[1]}</button>`).join("");
 document.querySelectorAll("#nav button").forEach(b=>b.onclick=()=>{
  document.querySelectorAll("#nav button").forEach(x=>x.classList.toggle("on",x===b));
@@ -152,6 +182,52 @@ async function labelOtomatis(){if(!need())return;
   headers:{"Content-Type":"application/json"},body:"{}"});
  alert(d.dilabeli+" baris dilabeli leksikon. Koreksi yang ragu secara manual.");
  await loadDatasets();openDs(d.id)}
+let aiPresets={};
+async function loadAI(){const s=await api("/api/llm/settings");aiPresets=s.presets;
+ $("aiProvider").innerHTML=Object.entries(s.presets).map(([k,v])=>
+  `<option value="${k}" ${k===s.provider?"selected":""}>${esc(v.nama)}</option>`).join("");
+ $("aiBaseUrl").value=s.base_url;$("aiModel").value=s.model;
+ $("aiTemp").value=s.temperature;$("aiBatch").value=s.batch_size;$("aiKey").value="";
+ const env=Object.entries(s.env_override||{});
+ $("aiKeyInfo").textContent=(s.api_key_set?`API key tersimpan: ${s.api_key_masked}. `:"Belum ada API key tersimpan. ")
+  +(env.length?`Ditentukan variabel lingkungan: ${env.map(([k,v])=>v).join(", ")} (mengalahkan isian di sini).`:"")}
+$("aiProvider").onchange=()=>{const p=aiPresets[$("aiProvider").value];
+ if(p&&$("aiProvider").value!=="kustom"){$("aiBaseUrl").value=p.base_url;$("aiModel").value=p.model}};
+async function saveAI(){const s=await api("/api/llm/settings",{method:"POST",
+ headers:{"Content-Type":"application/json"},body:JSON.stringify({
+  provider:$("aiProvider").value,base_url:$("aiBaseUrl").value,model:$("aiModel").value,
+  api_key:$("aiKey").value,hapus_api_key:$("aiHapusKey").checked,
+  temperature:parseFloat($("aiTemp").value),batch_size:parseInt($("aiBatch").value)})});
+ $("aiHapusKey").checked=false;await loadAI();
+ $("aiTestOut").textContent="Pengaturan AI tersimpan lokal."}
+async function testAI(){$("aiTestOut").textContent="Menghubungi penyedia AI...";
+ try{await saveAI();const d=await api("/api/llm/test",{method:"POST"});
+  $("aiTestOut").textContent=d.ok?`Koneksi berhasil: model ${d.model} membalas "${d.balasan}" (${d.durasi_ms} ms).`
+   :`Koneksi gagal: ${d.error}`}
+ catch(e){$("aiTestOut").textContent="Koneksi gagal: "+e.message}}
+async function labelAI(){if(!need())return;
+ const mode=$("aiMode").value;
+ if(mode==="semua"&&!confirm("Label AI akan menimpa label semua baris aktif. Lanjutkan?"))return;
+ $("aiBtn").disabled=true;$("aiProg").hidden=false;$("aiProg").value=0;$("aiFail").innerHTML="";
+ let exclude=[],after=0,done=0,failed=[],total=null;
+ try{while(true){
+  const d=await api(`/api/dataset/${active.id}/label-ai`,{method:"POST",
+   headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({mode,exclude_ids:exclude,after_id:after})});
+  if(total===null)total=d.total_target;
+  if(d.error){$("aiStatus").textContent="Labelling AI berhenti: "+d.error;break}
+  done+=d.dilabeli;failed.push(...(d.gagal||[]));
+  exclude.push(...(d.gagal||[]).map(g=>g.id));after=d.next_after_id||after;
+  const processed=done+failed.length;
+  $("aiProg").value=total?Math.min(100,processed/total*100):100;
+  $("aiStatus").textContent=`Labelling AI: ${done} berhasil, ${failed.length} gagal, dari ${total} baris target.`;
+  if(d.selesai)break;
+ }
+ if(failed.length)$("aiFail").innerHTML="<b>Baris gagal (label lama tidak diubah):</b><br>"+
+  failed.slice(0,20).map(g=>`Baris #${g.id}: ${esc(g.error)}`).join("<br>")
+  +(failed.length>20?`<br>...dan ${failed.length-20} lainnya.`:"");
+ }catch(e){$("aiStatus").textContent="Labelling AI gagal: "+e.message}
+ $("aiBtn").disabled=false;await loadDatasets();openDs(active.id)}
 function renderLabels(){if(!active)return;
  const aktif=rows.filter(r=>r.status==="aktif");
  const ber=aktif.filter(r=>r.label).length;
@@ -166,7 +242,7 @@ function renderLabels(){if(!active)return;
   <td>${esc(r.teks_bersih)}</td>
   <td><select onchange="setLabel(${r.id},this.value)"><option value="">—</option>
   ${active.labels.map(l=>`<option ${l===r.label?"selected":""}>${esc(l)}</option>`).join("")}</select></td>
-  <td><span class="tag">${esc(r.label_sumber||"-")}${r.skor!=null?" ("+r.skor+")":""}</span></td></tr>`).join("")
+  <td><span class="tag" title="${esc(r.alasan||"")}">${esc(r.label_sumber||"-")}${r.keyakinan!=null?" ("+Math.round(r.keyakinan*100)+"%)":r.skor!=null?" ("+r.skor+")":""}</span></td></tr>`).join("")
  +"</table>"+(list.length>300?`<p class="mut">Menampilkan 300 dari ${list.length}.</p>`:"");
  document.querySelectorAll("#labelTable tr[data-id]").forEach(tr=>tr.onkeydown=e=>{
   const i=parseInt(e.key)-1;if(active.labels[i])setLabel(+tr.dataset.id,active.labels[i])})}
@@ -194,5 +270,5 @@ function laporan(){if(need())window.open(`/api/dataset/${active.id}/laporan`,"_b
 renderToggles({case_folding:1,hapus_url:1,hapus_mention:1,hapus_rt:1,hapus_emoji:1,hapus_angka:1,
  hapus_tanda_baca:1,hashtag_jadi_kata:1,huruf_berulang:1,normalisasi_slang:1,tokenizing:1,
  stopword:1,stemming:1,sisihkan_duplikat:1,sisihkan_kosong:1});
-loadDatasets();
+loadDatasets();loadAI();
 </script></body></html>
