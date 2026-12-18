@@ -1,0 +1,26 @@
+PREPROCESSING & LABELLING TEKS - VERSI WINDOWS SEKALI KLIK
+==========================================================
+
+1. Ekstrak ZIP ini ke folder pilihanmu, misalnya D:\Preprocessing-Labelling
+   (disk D disarankan bila disk C hampir penuh).
+2. Klik dua kali: Jalankan-Preprocessing-Labelling.bat
+3. Pada jalan pertama, script membuat folder .venv dan memasang Flask,
+   pandas, dan openpyxl. Ini butuh internet dan bisa memakan beberapa menit.
+   Jalan berikutnya langsung membuka aplikasi.
+4. Browser terbuka sendiri ke http://127.0.0.1:5057
+   Port 5057 dipakai agar tidak bentrok dengan KlipKu (port 5000).
+5. Jangan tutup jendela hitam selama aplikasi dipakai.
+   Tutup jendela itu untuk berhenti.
+
+Syarat: Python 3.10 atau lebih baru dari python.org, dengan pilihan
+"Add python.exe to PATH" dicentang saat memasang. Bila Python belum ada,
+script akan memberi tahu dan berhenti tanpa mengubah apa pun.
+
+Data dan API key AI tersimpan lokal di folder data\ di dalam folder aplikasi
+ini. Aplikasi hanya bisa diakses dari PC-mu sendiri (127.0.0.1), bukan dari
+jaringan. Jangan hapus folder data\ bila dataset dan pengaturan AI-mu mau
+tetap tersimpan.
+
+Untuk labelling AI: buka panel Pengaturan AI di aplikasi, pilih penyedia
+(OpenAI, OpenRouter, Groq, Gemini, Ollama lokal, atau kustom), isi model
+dan API key-mu, tekan Tes Koneksi, lalu Labeli dengan AI.
